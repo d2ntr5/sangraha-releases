@@ -1,0 +1,127 @@
+diff --git a/lib/sync.c b/lib/sync.c
+index 35b08c7..0e2aefe 100644
+--- a/lib/sync.c
++++ b/lib/sync.c
+@@ -57,21 +57,13 @@
+ 
+ #include <stdio.h>
+ 
++#include <sys/socket.h>
++#include "slist.h"
+ #include "smb2.h"
+ #include "libsmb2.h"
+ #include "libsmb2-raw.h"
+ #include "libsmb2-private.h"
+ 
+-static int pdu_on_list(struct smb2_pdu *list, struct smb2_pdu *pdu)
+-{
+-        for (; list; list = list->next) {
+-                if (list == pdu) {
+-                        return 1;
+-                }
+-        }
+-        return 0;
+-}
+-
+ /*
+  * Free a PDU that a sync call owns (caller_frees_pdu) after waiting for it
+  * failed, e.g. because the connection dropped. If it has not completed, its
+@@ -79,26 +71,50 @@ static int pdu_on_list(struct smb2_pdu *list, struct smb2_pdu *pdu)
+  * with SMB2_STATUS_SHUTDOWN first, as smb2_destroy_context() does for the
+  * PDUs it finds. The sync callback's cb_data must still be valid.
+  */
+-static void sync_free_pending_pdu(struct smb2_context *smb2,
+-                                  struct smb2_pdu *pdu)
++/*
++ * Sangraha (2026-12-29): one sync call can have more than one PDU queued:
++ * smb2_opendir() follows its CREATE with QUERY_DIRECTORY and CLOSE, and all
++ * of them call back into the cb_data the caller frees right after this.
++ * Completing only the first one left the others for smb2_destroy_context(),
++ * which then wrote to freed memory. So complete everything that is queued,
++ * as smb2_destroy_context() does. The wait only fails when the connection is
++ * unusable, so no reply can come for any of them.
++ */
++static void sync_complete_pdu(struct smb2_context *smb2,
++                              struct smb2_pdu *pdu, struct smb2_pdu *own)
+ {
+-        int pending = 0;
++        struct smb2_pdu *p;
+ 
++        SMB2_LIST_REMOVE(&smb2->outqueue, pdu);
++        SMB2_LIST_REMOVE(&smb2->waitqueue, pdu);
+         if (smb2->pdu == pdu) {
+                 smb2->pdu = NULL;
+-                pending = 1;
+         }
+         if (smb2->next_pdu == pdu) {
+                 smb2->next_pdu = NULL;
+-                pending = 1;
+         }
+-        if (pdu_on_list(smb2->outqueue, pdu) ||
+-            pdu_on_list(smb2->waitqueue, pdu)) {
+-                pending = 1;
++        for (p = pdu; p; p = p->next_compound) {
++                if (p->cb) {
++                        p->cb(smb2, SMB2_STATUS_SHUTDOWN, NULL, p->cb_data);
++                }
+         }
+-        if (pending && pdu->cb) {
+-                pdu->cb(smb2, SMB2_STATUS_SHUTDOWN, NULL, pdu->cb_data);
++        if (pdu != own) {
++                smb2_free_pdu(smb2, pdu);
+         }
++}
++
++static void sync_free_pending_pdu(struct smb2_context *smb2,
++                                  struct smb2_pdu *pdu)
++{
++        struct smb2_pdu *p;
++
++        /* A callback may queue another PDU, so repeat until all are empty. */
++        while ((p = smb2->outqueue) || (p = smb2->pdu) ||
++               (p = smb2->next_pdu) || (p = smb2->waitqueue)) {
++                sync_complete_pdu(smb2, p, pdu);
++        }
++        /* A reply that was half read belonged to one of them. */
++        smb2_free_iovector(smb2, &smb2->in);
+         smb2_free_pdu(smb2, pdu);
+ }
+ 
+@@ -106,6 +122,9 @@ static int wait_for_reply(struct smb2_context *smb2,
+                           struct sync_cb_data *cb_data)
+ {
+         time_t t = time(NULL);
++        /* Sangraha: when the reply being received last grew */
++        time_t moved = t;
++        size_t got = smb2->in.num_done;
+ 
+         while (!cb_data->is_finished) {
+ 		struct pollfd pfd;
+@@ -124,6 +143,27 @@ static int wait_for_reply(struct smb2_context *smb2,
+ 		}
+                 if (smb2->timeout) {
+                         smb2_timeout_pdus(smb2);
++                        /*
++                         * Sangraha (2026-12-29): once the header of a reply
++                         * has arrived, its PDU is in smb2->pdu, on no queue,
++                         * and smb2_timeout_pdus() does not see it. If the
++                         * rest never came, this waited for ever. Give up
++                         * when nothing arrived for the timeout. A slow but
++                         * moving reply is left alone. The rest of the reply
++                         * must not reach buffers of the caller any more.
++                         */
++                        if (smb2->pdu == NULL || smb2->in.num_done != got) {
++                                got = smb2->in.num_done;
++                                moved = time(NULL);
++                        } else if (pfd.revents == 0 &&
++                                   time(NULL) - moved > smb2->timeout) {
++                                if (SMB2_VALID_SOCKET(smb2->fd)) {
++                                        shutdown(smb2->fd, SHUT_RDWR);
++                                }
++                                smb2_set_error(smb2, "Timeout: the reply "
++                                               "stopped arriving");
++                                return -1;
++                        }
+                 }
+ 		if (!SMB2_VALID_SOCKET(smb2->fd) && ((time(NULL) - t) > (smb2->timeout)))
+ 		{
